@@ -23,9 +23,37 @@ unsigned long lastNTPSync = 0;
 const unsigned long NTP_SYNC_INTERVAL = 3600000;  // 1 hour in milliseconds
 
 
-// Initialize the display with I2C interface
-// ESP32 default I2C: GPIO 21 (SDA), GPIO 22 (SCL)
-U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* clock=*/ 22, /* data=*/ 21, /* reset=*/ U8X8_PIN_NONE);
+///=========================== Tide data structures and parameters ===========================//
+
+// Structure for holding levels and times of predictions (nested within TideData)
+struct TidePrediction {
+    time_t timestamp;  // ← Time is HERE
+    float level;       // Water level in feet
+};
+
+// Structure for storing high and low tides (nested within TideData)
+struct HighLowTide {
+    time_t timestamp;
+    float level;
+};
+
+// Structure returned from the fetch function
+struct TideData {
+    std::vector<TidePrediction> predictions;  // All 10-min interval predictions for next 16 hours
+    HighLowTide nextHigh;
+    HighLowTide nextLow;
+    float currentLevel;  // NEW
+    bool isRising;       // NEW (true = rising, false = dropping)
+    bool valid;  // Whether data was successfully fetched
+};
+
+ 
+const char* noaa_host = "https://api.tidesandcurrents.noaa.gov";
+const int station_id = 9412110;  // Port San Luis
+const int forecast_hours = 16;
+
+
+
 
 void setup(void) {
   //Connect to screen
@@ -86,34 +114,66 @@ void connectToWiFi() {
 //CODE FOR FETCHING AND DEALING WITH TIDE DATA
 //////////////////////////////////////////////////////////
 
+/**
+ * Parse XML response and populate predictions vector
+ * Returns: true if parsing successful
+ */
+bool parseXMLAndExtractTides(const String& xml, TideData& result) {
+    // Simple XML parser - look for <pr t="..." v="..."/> tags
+    // Note: This is a simplified parser for the specific NOAA format
+    
+    int start = 0;
+    while ((start = xml.indexOf("<pr ", start)) != -1) {
+        // Extract timestamp
+        int t_start = xml.indexOf("t=\"", start) + 3;
+        int t_end = xml.indexOf("\"", t_start);
+        String time_str = xml.substring(t_start, t_end);
+        
+        // Extract value
+        int v_start = xml.indexOf("v=\"", start) + 3;
+        int v_end = xml.indexOf("\"", v_start);
+        String value_str = xml.substring(v_start, v_end);
+        
+        // Convert time string to timestamp (format: "2026-09-15 01:33")
+        struct tm timeinfo = {};
+        sscanf(time_str.c_str(), "%d-%d-%d %d:%d", 
+               &timeinfo.tm_year, &timeinfo.tm_mon, &timeinfo.tm_mday,
+               &timeinfo.tm_hour, &timeinfo.tm_min);
+        timeinfo.tm_year -= 1900;  // Years since 1900
+        timeinfo.tm_mon -= 1;      // Months are 0-11
+        timeinfo.tm_sec = 0;
+        
+        time_t timestamp = mktime(&timeinfo);
+        float level = value_str.toFloat();
+        
+        result.predictions.push_back({timestamp, level});
+        
+        start = t_end;
+    }
+    
+    return result.predictions.size() > 0;
+}
 
-// Structure for holding levels and times of predictions (nested within TideData)
-struct TidePrediction {
-    time_t timestamp;  // ← Time is HERE
-    float level;       // Water level in feet
-};
 
-// Structure for storing high and low tides (nested within TideData)
-struct HighLowTide {
-    time_t timestamp;
-    float level;
-};
 
-// Structure returned from the fetch function
-struct TideData {
-    std::vector<TidePrediction> predictions;  // All 10-min interval predictions for next 16 hours
-    HighLowTide nextHigh;
-    HighLowTide nextLow;
-    float currentLevel;  // NEW
-    bool isRising;       // NEW (true = rising, false = dropping)
-    bool valid;  // Whether data was successfully fetched
-};
+//Find next high and low tides by analyzing slope changes
+void parseHighLowFromXML(const String& xml, TideData& result) {
+    for (char type : {'H', 'L'}) {
+        String typeStr = String("type=\"") + type + "\"";
+        int pos = xml.indexOf(typeStr);
+        if (pos > 0) {
+            int t_idx = xml.lastIndexOf("t=\"", pos) + 3, v_idx = xml.lastIndexOf("v=\"", pos) + 3;
+            struct tm ti = {}; sscanf(xml.substring(t_idx, xml.indexOf("\"", t_idx)).c_str(), "%d-%d-%d %d:%d", &ti.tm_year, &ti.tm_mon, &ti.tm_mday, &ti.tm_hour, &ti.tm_min);
+            ti.tm_year -= 1900; ti.tm_mon -= 1;
+            HighLowTide tide = {mktime(&ti), xml.substring(v_idx, xml.indexOf("\"", v_idx)).toFloat()};
+            if (type == 'H') result.nextHigh = tide; else result.nextLow = tide;
+        }
+    }
+}
 
- 
-const char* noaa_host = "https://api.tidesandcurrents.noaa.gov";
-const int station_id = 9412110;  // Port San Luis
-const int forecast_hours = 16;
- 
+
+
+
 /**
  * Fetch tide data with single API call and extract high/low tides
  * Returns: TideData struct containing predictions and next high/low tides
@@ -155,7 +215,7 @@ TideData fetchAndParseTideData() {
     }
     
     String payload = http.getString();
-    http.end();
+
     
     // Parse XML and extract predictions
     if (!parseXMLAndExtractTides(payload, result)) {
@@ -168,7 +228,6 @@ TideData fetchAndParseTideData() {
     Serial.println(" tide predictions");
 
     //Find current level and if it is falling or dropping
-    time_t now = time(nullptr);
     for (size_t i = 0; i < result.predictions.size() - 1; i++) {
         if (result.predictions[i].timestamp <= now && 
             result.predictions[i + 1].timestamp > now) {
@@ -179,98 +238,23 @@ TideData fetchAndParseTideData() {
     }
 
 
+    //=============Second API call for HiLo====================//
+    String hilo_url = String(noaa_host) + "/api/prod/datagetter?station=" + station_id +
+                      "&begin_date=" + begin_date + "&end_date=" + end_date +
+                      "&product=predictions&interval=hilo&datum=STND&time_zone=lst_ldt&units=english&format=xml";
     
-    // Find next high and low tides by analyzing slope
-    findHighLowTides(result);
+    http.begin(hilo_url);  // Reuse same http object
+    int hiloCode = http.GET();
+    
+    if (hiloCode == 200) {
+        String hilo_payload = http.getString();
+        parseHighLowFromXML(hilo_payload, result);
+    }
+    http.end();
+
     
     result.valid = true;
     return result;
-}
- 
-/**
- * Parse XML response and populate predictions vector
- * Returns: true if parsing successful
- */
-bool parseXMLAndExtractTides(const String& xml, TideData& result) {
-    // Simple XML parser - look for <pr t="..." v="..."/> tags
-    // Note: This is a simplified parser for the specific NOAA format
-    
-    int start = 0;
-    while ((start = xml.indexOf("<pr ", start)) != -1) {
-        // Extract timestamp
-        int t_start = xml.indexOf("t=\"", start) + 3;
-        int t_end = xml.indexOf("\"", t_start);
-        String time_str = xml.substring(t_start, t_end);
-        
-        // Extract value
-        int v_start = xml.indexOf("v=\"", start) + 3;
-        int v_end = xml.indexOf("\"", v_start);
-        String value_str = xml.substring(v_start, v_end);
-        
-        // Convert time string to timestamp (format: "2026-09-15 01:33")
-        struct tm timeinfo = {};
-        sscanf(time_str.c_str(), "%d-%d-%d %d:%d", 
-               &timeinfo.tm_year, &timeinfo.tm_mon, &timeinfo.tm_mday,
-               &timeinfo.tm_hour, &timeinfo.tm_min);
-        timeinfo.tm_year -= 1900;  // Years since 1900
-        timeinfo.tm_mon -= 1;      // Months are 0-11
-        timeinfo.tm_sec = 0;
-        
-        time_t timestamp = mktime(&timeinfo);
-        float level = value_str.toFloat();
-        
-        result.predictions.push_back({timestamp, level});
-        
-        start = t_end;
-    }
-    
-    return result.predictions.size() > 0;
-}
- 
-
-
-//Find next high and low tides by analyzing slope changes
-void findHighLowTides(TideData& result) {
-    if (result.predictions.size() < 2) return;
-    
-    time_t now = time(nullptr);
-    bool found_high = false;
-    bool found_low = false;
-
-    // Look for peaks (high tides) and valleys (low tides)
-    for (size_t i = 1; i < result.predictions.size() - 1; i++) {
-        float prev_level = result.predictions[i - 1].level;
-        float curr_level = result.predictions[i].level;
-        float next_level = result.predictions[i + 1].level;
-        
-        time_t curr_time = result.predictions[i].timestamp;
-        
-        // Skip if we haven't reached current time yet
-        if (curr_time < now) continue;
-        
-        // High tide: peak (previous < current > next)
-        if (!found_high && prev_level < curr_level && curr_level > next_level) {
-            result.nextHigh = {curr_time, curr_level};
-            found_high = true;
-        }
-        
-        // Low tide: valley (previous > current < next)
-        if (!found_low && prev_level > curr_level && curr_level < next_level) {
-            result.nextLow = {curr_time, curr_level};
-            found_low = true;
-        }
-        
-        if (found_high && found_low) break;
-    }
-}
- 
-
-//Helper function to print time_t as formatted string
-void printTime(time_t timestamp) {
-    struct tm* timeinfo = localtime(&timestamp);
-    char buffer[32];
-    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", timeinfo);
-    Serial.println(buffer);
 }
 
 
@@ -286,7 +270,7 @@ void loop(void) {
   }
   
   //get tide data
-  TideData tideData = fetchAndParseTideData()
+  TideData tideData = fetchAndParseTideData();
 
 
 
@@ -300,15 +284,15 @@ void loop(void) {
     display.setTextColor(GxEPD_BLACK);
     display.setTextSize(3);
     display.setCursor(400, 200);
-    display.print(next_high->time);
+    display.print(tideData.nextHigh.timestamp);
 
     display.setCursor(400, 270);
-    display.print(next_low->time);
+    display.print(tideData.nextLow.timestamp);
 
 
   } while (display.nextPage());
 
-  delay(30000);  // Wait 5 seconds
+  delay(300000);  // Wait 5 minutes
 
 
 
