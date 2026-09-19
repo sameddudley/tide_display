@@ -1,4 +1,6 @@
 //TO DO
+//Current tide level is wrong
+//Find other bugs
 //Add e-ink plotting
 //Need functions for partial refresh and full refresh
 //funcs for printing current level, graph, etc
@@ -281,7 +283,24 @@ TideData fetchAndParseTideData() {
 
 //======================Drawing on E-ink display functions=================================//
 //Add code here
+void drawCurrentTide(const TideData& tideData){
+  //Display on E-ink
+  display.setFullWindow();
+  display.firstPage();
+  
+  do {
+    // Draw all your graphics here
+    display.setTextColor(GxEPD_BLACK);
+    display.setTextSize(3);
+    display.setCursor(100, 200);
+    display.print("Current tide level");
+    display.setCursor(100, 400);
+    display.print(tideData.currentLevel);
 
+  } while (display.nextPage());
+
+
+}
 
 
 
@@ -313,6 +332,8 @@ void loop(void) {
 
 
   } while (display.nextPage());
+
+  drawCurrentTide(tideData);
 
   delay(300000);  // Wait 5 minutes
 
