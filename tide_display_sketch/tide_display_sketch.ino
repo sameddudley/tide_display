@@ -119,59 +119,80 @@ void connectToWiFi() {
  * Returns: true if parsing successful
  */
 bool parseXMLAndExtractTides(const String& xml, TideData& result) {
-    // Simple XML parser - look for <pr t="..." v="..."/> tags
-    // Note: This is a simplified parser for the specific NOAA format
-    
-    int start = 0;
-    while ((start = xml.indexOf("<pr ", start)) != -1) {
-        // Extract timestamp
-        int t_start = xml.indexOf("t=\"", start) + 3;
-        int t_end = xml.indexOf("\"", t_start);
-        String time_str = xml.substring(t_start, t_end);
-        
-        // Extract value
-        int v_start = xml.indexOf("v=\"", start) + 3;
-        int v_end = xml.indexOf("\"", v_start);
-        String value_str = xml.substring(v_start, v_end);
-        
-        // Convert time string to timestamp (format: "2026-09-15 01:33")
-        struct tm timeinfo = {};
-        sscanf(time_str.c_str(), "%d-%d-%d %d:%d", 
-               &timeinfo.tm_year, &timeinfo.tm_mon, &timeinfo.tm_mday,
-               &timeinfo.tm_hour, &timeinfo.tm_min);
-        timeinfo.tm_year -= 1900;  // Years since 1900
-        timeinfo.tm_mon -= 1;      // Months are 0-11
-        timeinfo.tm_sec = 0;
-        
-        time_t timestamp = mktime(&timeinfo);
-        float level = value_str.toFloat();
-        
+    int pos = 0;
+    while ((pos = xml.indexOf("<pr ", pos)) != -1) {
+        int end = xml.indexOf('>', pos);
+        if (end == -1) break;
+        String tag = xml.substring(pos, end);
+        pos = end;
+
+        time_t timestamp = parseNoaaTime(getAttr(tag, "t"));
+        float level      = getAttr(tag, "v").toFloat();
+
         result.predictions.push_back({timestamp, level});
-        
-        start = t_end;
     }
-    
     return result.predictions.size() > 0;
 }
 
 
 
-//Find next high and low tides by analyzing slope changes
+// Find the next upcoming high and low tide from the NOAA hilo XML
 void parseHighLowFromXML(const String& xml, TideData& result) {
-    for (char type : {'H', 'L'}) {
-        String typeStr = String("type=\"") + type + "\"";
-        int pos = xml.indexOf(typeStr);
-        if (pos > 0) {
-            int t_idx = xml.lastIndexOf("t=\"", pos) + 3, v_idx = xml.lastIndexOf("v=\"", pos) + 3;
-            struct tm ti = {}; sscanf(xml.substring(t_idx, xml.indexOf("\"", t_idx)).c_str(), "%d-%d-%d %d:%d", &ti.tm_year, &ti.tm_mon, &ti.tm_mday, &ti.tm_hour, &ti.tm_min);
-            ti.tm_year -= 1900; ti.tm_mon -= 1;
-            HighLowTide tide = {mktime(&ti), xml.substring(v_idx, xml.indexOf("\"", v_idx)).toFloat()};
-            if (type == 'H') result.nextHigh = tide; else result.nextLow = tide;
-        }
-    }
+  time_t now = time(nullptr);
+  int pos = 0;
+
+  while ((pos = xml.indexOf("<pr ", pos)) != -1) {
+    int end = xml.indexOf('>', pos);
+    if (end == -1) break;
+    String tag = xml.substring(pos, end);
+    pos = end;
+
+    time_t t = parseNoaaTime(getAttr(tag, "t"));
+    if (t <= now) continue;                    // already happened, skip
+
+    String type = getAttr(tag, "type");
+    float level = getAttr(tag, "v").toFloat();
+
+    if (type == "H" && result.nextHigh.timestamp == 0)      result.nextHigh = {t, level};
+    else if (type == "L" && result.nextLow.timestamp == 0)  result.nextLow  = {t, level};
+
+    if (result.nextHigh.timestamp && result.nextLow.timestamp) break;  // got both
+  }
 }
 
 
+
+// Get the value of an attribute (e.g. t="...") from a single XML tag
+String getAttr(const String& tag, const char* name) {
+  String key = String(" ") + name + "=\"";
+  int start = tag.indexOf(key);
+  if (start < 0) return "";
+  start += key.length();
+  return tag.substring(start, tag.indexOf('"', start));
+}
+
+// Convert NOAA's "2026-09-15 01:33" (local time) into a time_t
+time_t parseNoaaTime(const String& s) {
+  struct tm ti = {};
+  sscanf(s.c_str(), "%d-%d-%d %d:%d",
+         &ti.tm_year, &ti.tm_mon, &ti.tm_mday, &ti.tm_hour, &ti.tm_min);
+  ti.tm_year -= 1900;
+  ti.tm_mon  -= 1;
+  ti.tm_isdst = -1;
+  return mktime(&ti);
+}
+
+// Format a time_t as "9:05 AM" (local time, no leading zero on the hour)
+String formatTime12h(time_t t) {
+  if (t == 0) return "--:--";          // tide was never populated
+  struct tm ti;
+  localtime_r(&t, &ti);
+  int hour12 = ti.tm_hour % 12;
+  if (hour12 == 0) hour12 = 12;
+  char buf[12];
+  snprintf(buf, sizeof(buf), "%d:%02d %s", hour12, ti.tm_min, ti.tm_hour >= 12 ? "PM" : "AM");
+  return String(buf);
+}
 
 
 /**
@@ -258,6 +279,9 @@ TideData fetchAndParseTideData() {
 }
 
 
+//======================Drawing on E-ink display functions=================================//
+//Add code here
+
 
 
 
@@ -273,8 +297,6 @@ void loop(void) {
   TideData tideData = fetchAndParseTideData();
 
 
-
-
   //Display on E-ink
   display.setFullWindow();
   display.firstPage();
@@ -284,10 +306,10 @@ void loop(void) {
     display.setTextColor(GxEPD_BLACK);
     display.setTextSize(3);
     display.setCursor(400, 200);
-    display.print(tideData.nextHigh.timestamp);
+    display.print(formatTime12h(tideData.nextHigh.timestamp));
 
     display.setCursor(400, 270);
-    display.print(tideData.nextLow.timestamp);
+    display.print(formatTime12h(tideData.nextLow.timestamp));
 
 
   } while (display.nextPage());
