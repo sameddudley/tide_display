@@ -1,9 +1,10 @@
 //TO DO
-//Current tide level is wrong (add linear interpolation for real time updates?)
 //Find other bugs
-//add helper function to know hours until next high and low tide
 //Fix font
-//print graph on right side
+//Fix x-ticks to be 4 hour interval
+//add y axis
+//add 3ft tide line for time to not go out
+
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -61,6 +62,54 @@ TideData tideData;
 const char* noaa_host = "https://api.tidesandcurrents.noaa.gov";
 const int station_id = 9412110;  // Port San Luis
 const int forecast_hours = 16;
+
+//==========================E-ink helper functions and variables==========================/
+
+// Graph area on the right side of the screen
+const int GRAPH_X0 = LEFT_W + 10;      // left edge
+const int GRAPH_X1 = 800 - 10;         // right edge
+const int GRAPH_Y0 = RIBBON_H + 20;    // top (clear of the ribbon)
+const int GRAPH_Y1 = 480 - 100;        // bottom of the curve area
+
+// Everything needed to convert (time, level) -> pixels
+struct GraphScale {
+  time_t t0, t1;       // time window shown on the x-axis
+  float minL, maxL;    // level range shown on the y-axis
+};
+
+GraphScale makeGraphScale(const TideData& d) {
+  GraphScale g;
+  g.t0 = time(nullptr);
+  g.t1 = g.t0 + forecast_hours * 3600;
+  g.minL = 1000.0f;
+  g.maxL = -1000.0f;
+
+  for (const auto& p : d.predictions) {
+    if (p.timestamp < g.t0 || p.timestamp > g.t1) continue;
+    if (p.level < g.minL) g.minL = p.level;
+    if (p.level > g.maxL) g.maxL = p.level;
+  }
+  // Make sure the true high/low fit in the scale (they can fall between 10-min samples)
+  const HighLowTide hl[2] = { d.nextHigh, d.nextLow };
+  for (const auto& h : hl) {
+    if (h.timestamp < g.t0 || h.timestamp > g.t1) continue;   // also skips unset (0) entries
+    if (h.level < g.minL) g.minL = h.level;
+    if (h.level > g.maxL) g.maxL = h.level;
+  }
+  if (g.maxL - g.minL < 0.01f) g.maxL = g.minL + 1.0f;   // avoid divide-by-zero
+  return g;
+}
+
+int graphX(const GraphScale& g, time_t t) {
+  return GRAPH_X0 + (long)(t - g.t0) * (GRAPH_X1 - GRAPH_X0) / (long)(g.t1 - g.t0);
+}
+
+int graphY(const GraphScale& g, float level) {
+  float norm = (level - g.minL) / (g.maxL - g.minL);
+  return GRAPH_Y1 - (int)(norm * (GRAPH_Y1 - GRAPH_Y0));
+}
+
+//============================Run code==========================
 
 
 
@@ -229,7 +278,7 @@ TideData fetchAndParseTideData() {
     
     String url = String(noaa_host) + "/api/prod/datagetter?station=" + station_id +
                  "&begin_date=" + begin_date + "&end_date=" + end_date +
-                 "&product=predictions&interval=10&datum=STND&time_zone=lst_ldt&units=english&format=xml";
+                 "&product=predictions&interval=10&datum=MLLW&time_zone=lst_ldt&units=english&format=xml";
     
     Serial.print("URL: ");
     Serial.println(url);
@@ -272,7 +321,7 @@ TideData fetchAndParseTideData() {
     //=============Second API call for HiLo====================//
     String hilo_url = String(noaa_host) + "/api/prod/datagetter?station=" + station_id +
                       "&begin_date=" + begin_date + "&end_date=" + end_date +
-                      "&product=predictions&interval=hilo&datum=STND&time_zone=lst_ldt&units=english&format=xml";
+                      "&product=predictions&interval=hilo&datum=MLLW&time_zone=lst_ldt&units=english&format=xml";
     
     http.begin(hilo_url);  // Reuse same http object
     int hiloCode = http.GET();
@@ -302,8 +351,115 @@ void updateCurrentLevel(TideData& d) {
   }
 }
 
+String formatTimeUntil(time_t target) {
+  if (target == 0) return "--";              // tide was never populated
+  long secs = (long)(target - time(nullptr));
+  if (secs < 0) secs = 0;                    // already passed, don't show negatives
+  int totalMins = secs / 60;
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%dh %dm", totalMins / 60, totalMins % 60);
+  return String(buf);
+}
+
+
+
+
+void drawTideCurve(const TideData& d, const GraphScale& g) {
+  bool havePrev = false;
+  int px = 0, py = 0;
+
+  for (const auto& p : d.predictions) {
+    if (p.timestamp < g.t0 || p.timestamp > g.t1) continue;
+
+    int x = graphX(g, p.timestamp);
+    int y = graphY(g, p.level);
+
+    if (havePrev) {
+      display.drawLine(px, py,     x, y,     GxEPD_BLACK);
+      display.drawLine(px, py + 1, x, y + 1, GxEPD_BLACK);  // fake 2px thickness
+    }
+    px = x;
+    py = y;
+    havePrev = true;
+  }
+}
+
+
 
 //======================Drawing on E-ink display=================================//
+const int LABEL_LINE_H = 18;   // pixel spacing between the two label lines (text size 2)
+const int LABEL_GAP = 45;   // pixels between the dot and the label; increase to push farther away
+const int AXIS_Y = GRAPH_Y1 + 30;      // y position of the x-axis line
+const int TICK_LEN = 6;
+const int TICK_STEP_HOURS = 2;
+
+void drawXAxis(const GraphScale& g) {
+  display.setTextColor(GxEPD_BLACK);
+  display.setTextSize(2);
+
+  // Axis line (2 px thick, same trick as the curve)
+  display.drawFastHLine(GRAPH_X0, AXIS_Y,     GRAPH_X1 - GRAPH_X0, GxEPD_BLACK);
+  display.drawFastHLine(GRAPH_X0, AXIS_Y + 1, GRAPH_X1 - GRAPH_X0, GxEPD_BLACK);
+
+  // First tick: the next whole hour after the window starts, bumped to an even hour
+  time_t t = g.t0 - (g.t0 % 3600) + 3600;
+  struct tm ti;
+  localtime_r(&t, &ti);
+  if (ti.tm_hour % TICK_STEP_HOURS != 0) t += 3600;
+
+  // One tick every 2 hours until the end of the window
+  for (; t <= g.t1; t += TICK_STEP_HOURS * 3600) {
+    int x = graphX(g, t);
+    display.drawFastVLine(x, AXIS_Y + 2, TICK_LEN, GxEPD_BLACK);
+
+    // Label like "8PM" or "12AM"
+    localtime_r(&t, &ti);
+    int h12 = ti.tm_hour % 6;
+    if (h12 == 0) h12 = 12;
+    String label = String(h12) + (ti.tm_hour >= 12 ? "PM" : "AM");
+    drawCenteredText(label, x, AXIS_Y + TICK_LEN + 8);
+  }
+}
+
+// Print `s` horizontally centered on cx with its top edge at topY.
+// Adafruit GFX has no "anchor='mm'", so we measure the text ourselves.
+void drawCenteredText(const String& s, int cx, int topY) {
+  int16_t bx, by;
+  uint16_t bw, bh;
+  display.getTextBounds(s, 0, 0, &bx, &by, &bw, &bh);
+
+  int x = cx - bw / 2;
+  x = constrain(x, GRAPH_X0, GRAPH_X1 - (int)bw);   // keep the label on screen
+  display.setCursor(x - bx, topY - by);
+  display.print(s);
+}
+
+// Draw a dot on the curve plus a two-line label ("9:05 AM" / "5.2 ft")
+void drawTideMarker(const GraphScale& g, const HighLowTide& tide, bool isHigh) {
+  if (tide.timestamp == 0) return;                              // never found
+  if (tide.timestamp < g.t0 || tide.timestamp > g.t1) return;   // outside the graph window
+
+  int x = graphX(g, tide.timestamp);
+  int y = graphY(g, tide.level);
+
+  display.fillCircle(x, y, 6, GxEPD_BLACK);
+
+  display.setTextSize(2);
+  String line1 = formatTime12h(tide.timestamp);
+  String line2 = String(tide.level, 1) + " ft";
+
+  // High: label sits below the peak. Low: label sits above the trough.
+  int labelH = LABEL_LINE_H + 16;   // two lines of size-2 text (16 px tall each line, spaced 18 apart)
+  int topY = isHigh ? (y + LABEL_GAP) : (y - LABEL_GAP - labelH);
+
+  drawCenteredText(line1, x, topY);
+  drawCenteredText(line2, x, topY + LABEL_LINE_H);
+}
+
+
+
+
+
 void drawLeft(const TideData& tideData) {
   
   display.setTextColor(GxEPD_BLACK);
@@ -320,33 +476,29 @@ void drawLeft(const TideData& tideData) {
   display.print(" ft ");
   display.write(tideData.isRising ? 24 : 25);
 
-  //next high tide
+  //time until next high tide
   display.setTextSize(3);
   display.setCursor(20, 60);
-  display.print("Next high in 6h 7m");
-  
-  display.setCursor(20, 90);
-  display.print("example tide data");
+  display.print("Next high tide: ");
+  display.setCursor(70, 110);
+  display.print(formatTimeUntil(tideData.nextHigh.timestamp));
 
-  //next low tide
-  display.setCursor(20, 340);
-  display.print("Next low in 2h 5m");
-
-  display.setCursor(20, 390);
-  display.print("example tide data");
-
-  
-
-
-
+  //time until next low tide
+  display.setCursor(20, 350);
+  display.print("Next low tide: ");
+  display.setCursor(70, 400);
+  display.print(formatTimeUntil(tideData.nextLow.timestamp));
 
 }
 
 void drawRight(const TideData& tideData) {
-  // Current tide level
-  display.setTextSize(3);
-  display.setCursor(360, 200);
-  display.print("Right side screen");
+  if (tideData.predictions.empty()) return;
+  GraphScale g = makeGraphScale(tideData);
+  drawXAxis(g);
+  
+  drawTideCurve(tideData, g);
+  drawTideMarker(g, tideData.nextHigh, true);
+  drawTideMarker(g, tideData.nextLow,  false);
 }
 
 
