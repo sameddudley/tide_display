@@ -1,9 +1,9 @@
 //TO DO
-//Current tide level is wrong
+//Current tide level is wrong (add linear interpolation for real time updates?)
 //Find other bugs
-//Add e-ink plotting
-//Need functions for partial refresh and full refresh
-//funcs for printing current level, graph, etc
+//add helper function to know hours until next high and low tide
+//Fix font
+//print graph on right side
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -23,6 +23,12 @@ GxEPD2_BW<GxEPD2_750_T7, GxEPD2_750_T7::HEIGHT> display(GxEPD2_750_T7(15, 27, 26
 //initalize tracker for periodically syncing time
 unsigned long lastNTPSync = 0;
 const unsigned long NTP_SYNC_INTERVAL = 3600000;  // 1 hour in milliseconds
+
+//params for e-ink screen refresh
+const int FULL_REFRESH_EVERY = 15;    // in minutes (one pass = one minute)
+int passCount = 0;
+const int RIBBON_H = 32;
+const int LEFT_X = 0, LEFT_Y = RIBBON_H, LEFT_W = 340, LEFT_H = 480 - RIBBON_H;
 
 
 ///=========================== Tide data structures and parameters ===========================//
@@ -44,11 +50,13 @@ struct TideData {
     std::vector<TidePrediction> predictions;  // All 10-min interval predictions for next 16 hours
     HighLowTide nextHigh;
     HighLowTide nextLow;
-    float currentLevel;  // NEW
-    bool isRising;       // NEW (true = rising, false = dropping)
-    bool valid;  // Whether data was successfully fetched
+    float currentLevel;
+    bool isRising;       //(true = rising, false = dropping)
+    bool valid;  //Whether data was successfully fetched
 };
 
+//Declare global variable so that drawing can see it
+TideData tideData;
  
 const char* noaa_host = "https://api.tidesandcurrents.noaa.gov";
 const int station_id = 9412110;  // Port San Luis
@@ -280,26 +288,101 @@ TideData fetchAndParseTideData() {
     return result;
 }
 
+void updateCurrentLevel(TideData& d) {
+  time_t now = time(nullptr);
+  for (size_t i = 0; i + 1 < d.predictions.size(); i++) {
+    const TidePrediction& a = d.predictions[i];
+    const TidePrediction& b = d.predictions[i + 1];
+    if (a.timestamp <= now && b.timestamp > now) {
+      float frac = (float)(now - a.timestamp) / (b.timestamp - a.timestamp);
+      d.currentLevel = a.level + frac * (b.level - a.level);   // linear interpolation
+      d.isRising = b.level > a.level;
+      break;
+    }
+  }
+}
 
-//======================Drawing on E-ink display functions=================================//
-//Add code here
-void drawCurrentTide(const TideData& tideData){
-  //Display on E-ink
+
+//======================Drawing on E-ink display=================================//
+void drawLeft(const TideData& tideData) {
+  
+  display.setTextColor(GxEPD_BLACK);
+
+
+  // Current tide level
+  display.setTextSize(3);
+  display.setCursor(20, 200);
+  display.print("Tide level now");
+  display.setTextSize(5);
+  
+  display.setCursor(20, 250);              // I moved x to 20 so it lines up with the label
+  display.print(tideData.currentLevel, 1);
+  display.print(" ft ");
+  display.write(tideData.isRising ? 24 : 25);
+
+  //next high tide
+  display.setTextSize(3);
+  display.setCursor(20, 60);
+  display.print("Next high in 6h 7m");
+  
+  display.setCursor(20, 90);
+  display.print("example tide data");
+
+  //next low tide
+  display.setCursor(20, 340);
+  display.print("Next low in 2h 5m");
+
+  display.setCursor(20, 390);
+  display.print("example tide data");
+
+  
+
+
+
+
+}
+
+void drawRight(const TideData& tideData) {
+  // Current tide level
+  display.setTextSize(3);
+  display.setCursor(360, 200);
+  display.print("Right side screen");
+}
+
+
+void drawRibbon() {
+  display.setTextColor(GxEPD_BLACK);
+  display.setTextSize(3);
+  display.setCursor(340, 3);
+  display.print(formatTime12h(time(nullptr)));
+  display.drawFastHLine(0, RIBBON_H - 1, display.width(), GxEPD_BLACK);   // line under it
+}
+
+
+void partialRefreshLeft() {
+  display.setPartialWindow(LEFT_X, LEFT_Y, LEFT_W, LEFT_H);
+  display.firstPage();
+  do {
+    drawLeft(tideData);
+  } while (display.nextPage());
+}
+
+void partialRefreshRibbon() {
+  display.setPartialWindow(0, 0, display.width(), RIBBON_H);
+  display.firstPage();
+  do {
+    drawRibbon();
+  } while (display.nextPage());
+}
+
+void fullRefresh() {
   display.setFullWindow();
   display.firstPage();
-  
   do {
-    // Draw all your graphics here
-    display.setTextColor(GxEPD_BLACK);
-    display.setTextSize(3);
-    display.setCursor(100, 200);
-    display.print("Current tide level");
-    display.setCursor(100, 400);
-    display.print(tideData.currentLevel);
-
+    drawLeft(tideData);
+    drawRight(tideData);
+    drawRibbon();
   } while (display.nextPage());
-
-
 }
 
 
@@ -312,31 +395,21 @@ void loop(void) {
     lastNTPSync = millis();
   }
   
-  //get tide data
-  TideData tideData = fetchAndParseTideData();
 
 
-  //Display on E-ink
-  display.setFullWindow();
-  display.firstPage();
-  
-  do {
-    // Draw all your graphics here
-    display.setTextColor(GxEPD_BLACK);
-    display.setTextSize(3);
-    display.setCursor(400, 200);
-    display.print(formatTime12h(tideData.nextHigh.timestamp));
+  if (passCount % FULL_REFRESH_EVERY == 0) {
+    TideData fresh = fetchAndParseTideData();
+    if (fresh.valid) tideData = fresh;
+    updateCurrentLevel(tideData);
+    fullRefresh();
+  } else {
+    updateCurrentLevel(tideData);
+    partialRefreshLeft();
+    partialRefreshRibbon();
+  }
+  passCount++;
 
-    display.setCursor(400, 270);
-    display.print(formatTime12h(tideData.nextLow.timestamp));
-
-
-  } while (display.nextPage());
-
-  drawCurrentTide(tideData);
-
-  delay(300000);  // Wait 5 minutes
-
+  delay((60 - time(nullptr) % 60) * 1000);
 
 
 /*
