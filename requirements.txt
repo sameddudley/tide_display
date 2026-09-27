@@ -1,0 +1,10 @@
+//Software
+Arduino IDE
+
+//libraries
+GxEPD2_BW Library
+
+//Hardware
+Waveshare 7.5 inch E-Paper 2 color BW display
+Waveshare E-Paper driver board
+USB-C cable
