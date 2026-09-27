@@ -1,6 +1,5 @@
 //TO DO
-//Find other bugs
-//add 3ft tide line for time to not go out
+//Testing and validation that it is working properly
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -531,7 +530,6 @@ void drawLeft(const TideData& tideData) {
   display.setTextColor(GxEPD_BLACK);
 
   // Current tide level
-
   display.setTextSize(3);
   
   display.setCursor(20, 125);
@@ -554,7 +552,7 @@ void drawLeft(const TideData& tideData) {
   display.print("Time until 3ft:");
   display.setTextSize(5);
   display.setCursor(60, 340);
-  display.print(formatTimeUntil(tideData.next3ftCrossing));
+  display.print(tideData.next3ftCrossing == 0 ? String(forecast_hours) + "h +" : formatTimeUntil(tideData.next3ftCrossing));
 
 }
 
