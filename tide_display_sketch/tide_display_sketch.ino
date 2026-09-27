@@ -1,10 +1,6 @@
 //TO DO
 //Find other bugs
-//Fix font
-//Fix x-ticks to be 4 hour interval
-//add y axis
 //add 3ft tide line for time to not go out
-
 
 #include <Wire.h>
 #include <WiFi.h>
@@ -29,7 +25,7 @@ const unsigned long NTP_SYNC_INTERVAL = 3600000;  // 1 hour in milliseconds
 const int FULL_REFRESH_EVERY = 15;    // in minutes (one pass = one minute)
 int passCount = 0;
 const int RIBBON_H = 32;
-const int LEFT_X = 0, LEFT_Y = RIBBON_H, LEFT_W = 340, LEFT_H = 480 - RIBBON_H;
+const int LEFT_X = 0, LEFT_Y = RIBBON_H, LEFT_W = 290, LEFT_H = 480 - RIBBON_H;
 
 
 ///=========================== Tide data structures and parameters ===========================//
@@ -53,6 +49,7 @@ struct TideData {
     HighLowTide nextLow;
     float currentLevel;
     bool isRising;       //(true = rising, false = dropping)
+    time_t next3ftCrossing;   // NEW: when the tide next passes 3ft, either direction (0 = not found)
     bool valid;  //Whether data was successfully fetched
 };
 
@@ -62,12 +59,13 @@ TideData tideData;
 const char* noaa_host = "https://api.tidesandcurrents.noaa.gov";
 const int station_id = 9412110;  // Port San Luis
 const int forecast_hours = 16;
+const float THRESHOLD_LEVEL_FT = 3.0f;
 
 //==========================E-ink helper functions and variables==========================/
 
 // Graph area on the right side of the screen
 const int GRAPH_X0 = LEFT_W + 10;      // left edge
-const int GRAPH_X1 = 800 - 10;         // right edge
+const int GRAPH_X1 = 800 - 70;         // right edge
 const int GRAPH_Y0 = RIBBON_H + 20;    // top (clear of the ribbon)
 const int GRAPH_Y1 = 480 - 100;        // bottom of the curve area
 
@@ -96,6 +94,11 @@ GraphScale makeGraphScale(const TideData& d) {
     if (h.level < g.minL) g.minL = h.level;
     if (h.level > g.maxL) g.maxL = h.level;
   }
+
+  // Always include the 3 ft reference line in the visible range
+  if (g.minL > 3.0f) g.minL = 3.0f;
+  if (g.maxL < 3.0f) g.maxL = 3.0f;
+
   if (g.maxL - g.minL < 0.01f) g.maxL = g.minL + 1.0f;   // avoid divide-by-zero
   return g;
 }
@@ -193,6 +196,29 @@ bool parseXMLAndExtractTides(const String& xml, TideData& result) {
     return result.predictions.size() > 0;
 }
 
+// Find the next time the tide crosses `threshold`, in either direction.
+// Returns 0 if no crossing is found within the fetched prediction window.
+time_t findLevelCrossing(const TideData& d, float threshold) {
+  time_t now = time(nullptr);
+
+  for (size_t i = 0; i + 1 < d.predictions.size(); i++) {
+    const TidePrediction& a = d.predictions[i];
+    const TidePrediction& b = d.predictions[i + 1];
+
+    if (b.timestamp < now) continue;   // this whole segment is already in the past
+
+    bool aAbove = a.level >= threshold;
+    bool bAbove = b.level >= threshold;
+
+    if (aAbove != bAbove) {
+      // Threshold falls between these two samples — interpolate the exact time
+      float frac = (threshold - a.level) / (b.level - a.level);
+      time_t crossTime = a.timestamp + (time_t)(frac * (b.timestamp - a.timestamp));
+      if (crossTime >= now) return crossTime;   // only accept it if it's still ahead of us
+    }
+  }
+  return 0;  // never crosses within the window we fetched
+}
 
 
 // Find the next upcoming high and low tide from the NOAA hilo XML
@@ -259,7 +285,7 @@ String formatTime12h(time_t t) {
  * Returns: TideData struct containing predictions and next high/low tides
  */
 TideData fetchAndParseTideData() {
-    TideData result = {{}, {0, 0}, {0, 0}, 0.0, false, false};
+    TideData result = {{}, {0, 0}, {0, 0}, 0.0, false, 0, false};
     
     Serial.println("\n=== Fetching tide predictions from NOAA ===");
     
@@ -316,6 +342,8 @@ TideData fetchAndParseTideData() {
             break;
         }
     }
+
+    result.next3ftCrossing = findLevelCrossing(result, THRESHOLD_LEVEL_FT);
 
 
     //=============Second API call for HiLo====================//
@@ -391,11 +419,15 @@ const int LABEL_LINE_H = 18;   // pixel spacing between the two label lines (tex
 const int LABEL_GAP = 45;   // pixels between the dot and the label; increase to push farther away
 const int AXIS_Y = GRAPH_Y1 + 30;      // y position of the x-axis line
 const int TICK_LEN = 6;
-const int TICK_STEP_HOURS = 2;
+const int TICK_STEP_HOURS = 4;
+
+const int Y_TICK_LEN = 6;
+const int Y_LABEL_GAP = 6;   // space between tick end and label text
 
 void drawXAxis(const GraphScale& g) {
   display.setTextColor(GxEPD_BLACK);
   display.setTextSize(2);
+
 
   // Axis line (2 px thick, same trick as the curve)
   display.drawFastHLine(GRAPH_X0, AXIS_Y,     GRAPH_X1 - GRAPH_X0, GxEPD_BLACK);
@@ -405,7 +437,10 @@ void drawXAxis(const GraphScale& g) {
   time_t t = g.t0 - (g.t0 % 3600) + 3600;
   struct tm ti;
   localtime_r(&t, &ti);
-  if (ti.tm_hour % TICK_STEP_HOURS != 0) t += 3600;
+  while (ti.tm_hour % TICK_STEP_HOURS != 0) {
+    t += 3600;
+    localtime_r(&t, &ti);
+  }
 
   // One tick every 2 hours until the end of the window
   for (; t <= g.t1; t += TICK_STEP_HOURS * 3600) {
@@ -414,12 +449,34 @@ void drawXAxis(const GraphScale& g) {
 
     // Label like "8PM" or "12AM"
     localtime_r(&t, &ti);
-    int h12 = ti.tm_hour % 6;
+    int h12 = ti.tm_hour % 12;
     if (h12 == 0) h12 = 12;
     String label = String(h12) + (ti.tm_hour >= 12 ? "PM" : "AM");
     drawCenteredText(label, x, AXIS_Y + TICK_LEN + 8);
   }
 }
+
+void drawYAxis(const GraphScale& g) {
+  display.setTextColor(GxEPD_BLACK);
+  display.setTextSize(2);
+
+  // Axis line (2 px thick, same trick as elsewhere) — now on the right
+  display.drawFastVLine(GRAPH_X1,     GRAPH_Y0, GRAPH_Y1 - GRAPH_Y0, GxEPD_BLACK);
+  display.drawFastVLine(GRAPH_X1 + 1, GRAPH_Y0, GRAPH_Y1 - GRAPH_Y0, GxEPD_BLACK);
+
+  int lo = (int)ceil(g.minL);
+  int hi = (int)floor(g.maxL);
+
+  for (int lvl = lo; lvl <= hi; lvl++) {
+    int y = graphY(g, (float)lvl);
+    display.drawFastHLine(GRAPH_X1 + 2, y, Y_TICK_LEN, GxEPD_BLACK);  // tick, into the right margin
+
+    String label = String(lvl);   // no "ft" suffix
+    drawVCenteredText(label, GRAPH_X1 + 2 + Y_TICK_LEN + Y_LABEL_GAP, y);
+  }
+}
+
+
 
 // Print `s` horizontally centered on cx with its top edge at topY.
 // Adafruit GFX has no "anchor='mm'", so we measure the text ourselves.
@@ -434,7 +491,16 @@ void drawCenteredText(const String& s, int cx, int topY) {
   display.print(s);
 }
 
-// Draw a dot on the curve plus a two-line label ("9:05 AM" / "5.2 ft")
+// Print `s` with its left edge at leftX, vertically centered on cy
+void drawVCenteredText(const String& s, int leftX, int cy) {
+  int16_t bx, by;
+  uint16_t bw, bh;
+  display.getTextBounds(s, 0, 0, &bx, &by, &bw, &bh);
+  display.setCursor(leftX - bx, cy - bh / 2 - by);
+  display.print(s);
+}
+
+// Draw a dot on the curve plus a two-line label ("9:05 AM" / "5.2 ft") to its right
 void drawTideMarker(const GraphScale& g, const HighLowTide& tide, bool isHigh) {
   if (tide.timestamp == 0) return;                              // never found
   if (tide.timestamp < g.t0 || tide.timestamp > g.t1) return;   // outside the graph window
@@ -445,15 +511,15 @@ void drawTideMarker(const GraphScale& g, const HighLowTide& tide, bool isHigh) {
   display.fillCircle(x, y, 6, GxEPD_BLACK);
 
   display.setTextSize(2);
+
   String line1 = formatTime12h(tide.timestamp);
   String line2 = String(tide.level, 1) + " ft";
 
-  // High: label sits below the peak. Low: label sits above the trough.
-  int labelH = LABEL_LINE_H + 16;   // two lines of size-2 text (16 px tall each line, spaced 18 apart)
-  int topY = isHigh ? (y + LABEL_GAP) : (y - LABEL_GAP - labelH);
+  int textX = x + LABEL_GAP;              // to the right of the dot
+  int halfSpacing = LABEL_LINE_H / 2;
 
-  drawCenteredText(line1, x, topY);
-  drawCenteredText(line2, x, topY + LABEL_LINE_H);
+  drawVCenteredText(line1, textX, y - halfSpacing);
+  drawVCenteredText(line2, textX, y + halfSpacing);
 }
 
 
@@ -464,30 +530,31 @@ void drawLeft(const TideData& tideData) {
   
   display.setTextColor(GxEPD_BLACK);
 
-
   // Current tide level
+
   display.setTextSize(3);
-  display.setCursor(20, 200);
-  display.print("Tide level now");
-  display.setTextSize(5);
   
-  display.setCursor(20, 250);              // I moved x to 20 so it lines up with the label
+  display.setCursor(20, 125);
+  display.print("Tide level now");
+  
+  display.setTextSize(5);
+  display.setCursor(40, 170);
   display.print(tideData.currentLevel, 1);
   display.print(" ft ");
   display.write(tideData.isRising ? 24 : 25);
 
   //time until next high tide
   display.setTextSize(3);
-  display.setCursor(20, 60);
-  display.print("Next high tide: ");
-  display.setCursor(70, 110);
-  display.print(formatTimeUntil(tideData.nextHigh.timestamp));
+  
 
-  //time until next low tide
-  display.setCursor(20, 350);
-  display.print("Next low tide: ");
-  display.setCursor(70, 400);
-  display.print(formatTimeUntil(tideData.nextLow.timestamp));
+  //time until next time tide reaches 3ft
+  display.setFont();
+  display.setTextSize(3);
+  display.setCursor(20, 290);
+  display.print("Time until 3ft:");
+  display.setTextSize(5);
+  display.setCursor(60, 340);
+  display.print(formatTimeUntil(tideData.next3ftCrossing));
 
 }
 
@@ -495,6 +562,11 @@ void drawRight(const TideData& tideData) {
   if (tideData.predictions.empty()) return;
   GraphScale g = makeGraphScale(tideData);
   drawXAxis(g);
+  drawYAxis(g);
+
+  // Dashed line at the 3ft threshold: walk left to right, alternating 6px drawn / 4px skipped
+  int threshY = graphY(g, THRESHOLD_LEVEL_FT);
+  for (int x = GRAPH_X0; x < GRAPH_X1; x += 10) display.drawFastHLine(x, threshY, 6, GxEPD_BLACK);
   
   drawTideCurve(tideData, g);
   drawTideMarker(g, tideData.nextHigh, true);
@@ -504,7 +576,9 @@ void drawRight(const TideData& tideData) {
 
 void drawRibbon() {
   display.setTextColor(GxEPD_BLACK);
+  display.setFont();
   display.setTextSize(3);
+
   display.setCursor(340, 3);
   display.print(formatTime12h(time(nullptr)));
   display.drawFastHLine(0, RIBBON_H - 1, display.width(), GxEPD_BLACK);   // line under it
