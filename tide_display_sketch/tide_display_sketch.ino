@@ -10,7 +10,7 @@
 #include <vector>
 
 // Initialize wifi credentials
-const char* ssid = "mugs only";
+const char* ssid = "Mugs only";
 const char* password = "imthirsty";
 
 //Set up E-ink display
@@ -389,6 +389,114 @@ String formatTimeUntil(time_t target) {
 }
 
 
+//=========================== Night shading ===========================//
+const float SITE_LAT = 35.17f;     // Port San Luis
+const float SITE_LON = -120.76f;
+
+const int NIGHT_BAR_H     = 14;                 // pill height in px
+const int NIGHT_BAR_Y     = GRAPH_Y1 + 10;      // top of pill (between curve area and x-axis line)
+const int NIGHT_HATCH_GAP = 6;                  // px between diagonal lines (smaller = denser)
+
+static double normDeg(double a) { a = fmod(a, 360.0); if (a < 0) a += 360.0; return a; }
+static double normHr(double h)  { h = fmod(h, 24.0);  if (h < 0) h += 24.0;  return h; }
+
+// Sunrise or sunset (as time_t) for the local day containing `ref`.
+// Standard "sunrise equation" almanac algorithm, accurate to a minute or two.
+time_t sunEvent(time_t ref, bool sunrise) {
+  const double D2R = M_PI / 180.0, R2D = 180.0 / M_PI;
+  struct tm ti;
+  localtime_r(&ref, &ti);
+  int N = ti.tm_yday + 1;
+
+  double lngHour = SITE_LON / 15.0;
+  double t = N + ((sunrise ? 6.0 : 18.0) - lngHour) / 24.0;
+  double M = 0.9856 * t - 3.289;
+  double L = normDeg(M + 1.916 * sin(M * D2R) + 0.020 * sin(2 * M * D2R) + 282.634);
+
+  double RA = normDeg(R2D * atan(0.91764 * tan(L * D2R)));
+  RA += floor(L / 90.0) * 90.0 - floor(RA / 90.0) * 90.0;
+  RA /= 15.0;
+
+  double sinDec = 0.39782 * sin(L * D2R);
+  double cosDec = cos(asin(sinDec));
+  double cosH = (cos(90.833 * D2R) - sinDec * sin(SITE_LAT * D2R)) / (cosDec * cos(SITE_LAT * D2R));
+  if (cosH > 1.0 || cosH < -1.0) return 0;   // no sunrise/sunset (polar), not an issue here
+
+  double H = R2D * acos(cosH);
+  if (sunrise) H = 360.0 - H;
+  H /= 15.0;
+
+  double T  = H + RA - 0.06571 * t - 6.622;
+  double UT = normHr(T - lngHour);           // UTC hour of the event
+
+  // Anchor to this local day: build the UTC time, then pick the copy nearest local noon
+  struct tm noon = ti;
+  noon.tm_hour = 12; noon.tm_min = 0; noon.tm_sec = 0; noon.tm_isdst = -1;
+  time_t noonT = mktime(&noon);
+
+  time_t base = (noonT / 86400) * 86400 + (time_t)(UT * 3600.0);
+  time_t best = base;
+  for (int k = -1; k <= 1; k++) {
+    time_t c = base + (time_t)k * 86400;
+    if (labs((long)(c - noonT)) < labs((long)(best - noonT))) best = c;
+  }
+  return best;
+}
+
+// One hatched pill from time `a` to time `b` (clipped to the graph window)
+void drawNightBar(const GraphScale& g, time_t a, time_t b) {
+  if (a == 0 || b == 0) return;
+  if (a < g.t0) a = g.t0;
+  if (b > g.t1) b = g.t1;
+  if (b <= a) return;
+
+  int xa = graphX(g, a);
+  int xb = graphX(g, b);
+  int w  = xb - xa;
+  if (w < 4) return;
+
+  int h = NIGHT_BAR_H;
+  int r = h / 2;
+  if (w < h) r = w / 2;                       // very short bar: shrink the caps
+
+  int yTop = NIGHT_BAR_Y;
+  float yc = yTop + (h - 1) / 2.0f;           // vertical center
+
+  // Diagonal hatch, clipped to the rounded ends column by column
+  for (int x = xa; x <= xb; x++) {
+    float dx = 0;
+    if (x < xa + r)      dx = (xa + r) - x;
+    else if (x > xb - r) dx = x - (xb - r);
+    float inside = (float)r * r - dx * dx;
+    if (inside < 0) continue;
+    int half = (int)sqrtf(inside) - 1;        // -1 keeps hatch inside the outline
+    for (int y = (int)(yc - half); y <= (int)(yc + half); y++) {
+      if (((x + y) % NIGHT_HATCH_GAP) < 2) display.drawPixel(x, y, GxEPD_BLACK);   // 2px-thick "/" lines
+    }
+  }
+
+  // Rounded outline on top
+  display.drawRoundRect(xa, yTop, w + 1, h, r, GxEPD_BLACK);
+}
+
+// Draw every night that overlaps the graph window
+void drawNightBars(const GraphScale& g) {
+  for (int d = -1; d <= 1; d++) {
+    struct tm ti;
+    localtime_r(&g.t0, &ti);
+    ti.tm_mday += d;
+    ti.tm_hour = 12; ti.tm_min = 0; ti.tm_sec = 0; ti.tm_isdst = -1;
+    time_t day = mktime(&ti);                 // noon on day d (mktime normalizes the date)
+
+    time_t dusk = sunEvent(day, false);       // sunset on day d
+    time_t dawn = sunEvent(day + 86400, true);// sunrise on day d+1
+    drawNightBar(g, dusk, dawn);
+  }
+}
+
+
+
+//=======================================================================================
 
 
 void drawTideCurve(const TideData& d, const GraphScale& g) {
@@ -514,11 +622,15 @@ void drawTideMarker(const GraphScale& g, const HighLowTide& tide, bool isHigh) {
   String line1 = formatTime12h(tide.timestamp);
   String line2 = String(tide.level, 1) + " ft";
 
-  int textX = x + LABEL_GAP;              // to the right of the dot
+    int textX = x + LABEL_GAP;              // to the right of the dot
   int halfSpacing = LABEL_LINE_H / 2;
 
-  drawVCenteredText(line1, textX, y - halfSpacing);
-  drawVCenteredText(line2, textX, y + halfSpacing);
+  // Keep the label's lower line above the night bar (text is ~14px tall at size 2)
+  int maxLabelY = NIGHT_BAR_Y - 4 - 7 - halfSpacing;
+  int labelY = min(y, maxLabelY);
+
+  drawVCenteredText(line1, textX, labelY - halfSpacing);
+  drawVCenteredText(line2, textX, labelY + halfSpacing);
 }
 
 
@@ -559,6 +671,7 @@ void drawLeft(const TideData& tideData) {
 void drawRight(const TideData& tideData) {
   if (tideData.predictions.empty()) return;
   GraphScale g = makeGraphScale(tideData);
+  drawNightBars(g);
   drawXAxis(g);
   drawYAxis(g);
 
